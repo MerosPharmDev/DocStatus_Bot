@@ -1348,30 +1348,32 @@ def reconcile_wms_unassembled_returns(smartup, wms):
             remaining_items.append(item)
             continue
 
-        key = None
+        keys = []
         if code and series:
             candidate = series_key(code, series)
             if candidate in available_returns:
-                key = candidate
+                keys = [candidate]
         elif code:
-            # WMS sometimes omits the series in unassembled_items.  Match by
-            # product only when Smartup has one unambiguous returned series.
-            candidates = returns_by_code.get(code.casefold(), [])
-            if len(candidates) == 1:
-                key = candidates[0]
+            # WMS sometimes omits the series in unassembled_items.  Then the
+            # product's returns across all Smartup series count toward it.
+            keys = returns_by_code.get(code.casefold(), [])
 
         accepted = Decimal(0)
-        if key is not None and quantity > 0:
+        for key in keys:
+            if accepted >= quantity:
+                break
             available = max(
                 available_returns.get(key, Decimal(0)) - used_returns.get(key, Decimal(0)),
                 Decimal(0),
             )
-            accepted = min(quantity, available)
-            if accepted > 0:
-                used_returns[key] = used_returns.get(key, Decimal(0)) + accepted
-                accepted_item = dict(item)
-                accepted_item["remaining_quantity"] = native_quantity(accepted)
-                accepted_items.append(accepted_item)
+            taken = min(quantity - accepted, available)
+            if taken > 0:
+                used_returns[key] = used_returns.get(key, Decimal(0)) + taken
+                accepted += taken
+        if accepted > 0:
+            accepted_item = dict(item)
+            accepted_item["remaining_quantity"] = native_quantity(accepted)
+            accepted_items.append(accepted_item)
 
         remaining = quantity - accepted
         if remaining > 0:

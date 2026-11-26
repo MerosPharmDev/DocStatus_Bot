@@ -545,6 +545,53 @@ class BotTests(unittest.TestCase):
         self.assertEqual(reconciled["returned_unassembled_items"][0]["remaining_quantity"], 20)
         self.assertTrue(comparison["matches"])
 
+    def test_unassembled_item_without_series_uses_returns_from_all_series(self):
+        smartup = {
+            "order": {"order_products": [
+                {"product_code": "L1", "product_name": "Lidocaine", "card_code": series,
+                 "order_quant": 5, "sold_quant": 0, "return_quant": 5}
+                for series in ("A070326", "A090426", "A080326")
+            ]}
+        }
+        wms = {
+            "document_found": True, "assembly_found": True, "assembled": False,
+            "assembly_finished": False, "basket_has_items": False, "basket_quantity": 0,
+            "assembly_items": [], "basket_items": [],
+            "unassembled_items": [{
+                "product_code": "L1", "product_name": "Lidocaine",
+                "series": "", "remaining_quantity": 15,
+            }],
+        }
+
+        reconciled = bot.reconcile_wms_unassembled_returns(smartup, bot.normalize_wms(wms))
+
+        self.assertTrue(reconciled["assembly_finished"])
+        self.assertEqual(reconciled["unassembled_items"], [])
+        self.assertEqual(reconciled["returned_unassembled_items"][0]["remaining_quantity"], 15)
+
+    def test_unassembled_item_without_series_keeps_quantity_beyond_returns(self):
+        smartup = {
+            "order": {"order_products": [
+                {"product_code": "L1", "product_name": "Lidocaine", "card_code": series,
+                 "order_quant": 5, "sold_quant": 0, "return_quant": 5}
+                for series in ("S1", "S2")
+            ]}
+        }
+        wms = {
+            "document_found": True, "assembly_found": True, "assembled": False,
+            "assembly_finished": False, "basket_has_items": False, "basket_quantity": 0,
+            "assembly_items": [], "basket_items": [],
+            "unassembled_items": [{
+                "product_code": "L1", "product_name": "Lidocaine",
+                "series": "", "remaining_quantity": 14,
+            }],
+        }
+
+        reconciled = bot.reconcile_wms_unassembled_returns(smartup, bot.normalize_wms(wms))
+
+        self.assertFalse(reconciled["assembly_finished"])
+        self.assertEqual(reconciled["unassembled_items"][0]["remaining_quantity"], 4)
+
     def test_partial_return_reduces_but_does_not_hide_real_unassembled_quantity(self):
         smartup = {
             "order": {"order_products": [{
