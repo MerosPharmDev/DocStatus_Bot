@@ -127,6 +127,59 @@ class BotTests(unittest.TestCase):
         self.assertNotIn("Недоступный", text)
         self.assertNotIn("timeout", text)
 
+    def fallback_results_without_match(self, unavailable=True):
+        return {
+            "smartup": {
+                "document_found": True, "status_code": "B#V",
+                "status": "Доставлен", "order": {},
+            },
+            "warehouse_routing_exact": False,
+            "warehouse_codes": ["3"],
+            "warehouse_names": ["Склад Самарканд"],
+            "regions": [
+                {"name": "Ташкент", "selected": True, "wms_responsible": "Склад Ташкент",
+                 "wms": {"document_found": False, "assembly_found": False, "assembled": False}},
+                {"name": "Андижан", "selected": True, "wms_responsible": "Склад Андижан",
+                 "wms": {"document_found": False, "assembly_found": False, "assembled": False}},
+                {"name": "Самарканд", "selected": True, "wms_responsible": "Склад Самарканд",
+                 "wms": {"_error": "timeout"} if unavailable else {"document_found": False, "assembly_found": False, "assembled": False}},
+            ],
+            "_elapsed": 0,
+        }
+
+    def test_fallback_without_match_reports_only_unavailable_wms(self):
+        results = self.fallback_results_without_match()
+        bot.apply_wms_fallback_routing(results, [{"name": "Ташкент"}, {"name": "Андижан"}, {"name": "Самарканд"}])
+
+        text = bot.format_result("4698057", results)
+
+        self.assertIn("ℹ️ В этих WMS заявки нет: Ташкент, Андижан", text)
+        self.assertIn("📍 Регион: Самарканд", text)
+        self.assertNotIn("📍 Регион: Ташкент", text)
+        self.assertNotIn("расходный ордер не найден", text)
+        self.assertIn("ИТОГ: ПРОВЕРКА НЕ ЗАВЕРШЕНА", text)
+        self.assertIn("👤 Ответственный: Склад Самарканд", text)
+        self.assertNotIn("Склад Ташкент", text)
+        self.assertEqual(results["_summary"]["outcome"], "incomplete")
+
+    def test_fallback_without_match_in_uzbek_lists_not_found_wms(self):
+        results = self.fallback_results_without_match()
+        bot.apply_wms_fallback_routing(results, [{"name": "Ташкент"}, {"name": "Андижан"}, {"name": "Самарканд"}])
+
+        text = bot.format_result("4698057", results, "uz")
+
+        self.assertIn("Bu WMS tizimlarida buyurtma yo'q: Ташкент, Андижан", text)
+
+    def test_fallback_not_found_anywhere_is_still_a_problem(self):
+        results = self.fallback_results_without_match(unavailable=False)
+        bot.apply_wms_fallback_routing(results, [{"name": "Ташкент"}, {"name": "Андижан"}, {"name": "Самарканд"}])
+
+        text = bot.format_result("4698057", results)
+
+        self.assertIn("📍 Регион: Ташкент", text)
+        self.assertIn("ИТОГ: ЕСТЬ ПРОБЛЕМА", text)
+        self.assertNotIn("В этих WMS заявки нет", text)
+
     def test_wms_fallback_does_not_duplicate_smartup_warehouse_name(self):
         results = {
             "warehouse_routing_exact": False,
@@ -517,6 +570,77 @@ class BotTests(unittest.TestCase):
 
         self.assertTrue(result["matches"])
         self.assertEqual(result["issues"], [])
+
+    def promo_smartup(self, status_code="B#V", kamagra_return=1, bonus_name=None):
+        return {
+            "document_found": True, "status_code": status_code, "status": "Доставлен",
+            "order": {
+                "order_products": [
+                    {"product_code": "K1", "product_name": "Камагра таб.100мг№4 Силденафил / Ажанта Фарма / Индия",
+                     "card_code": "PA02456", "order_quant": "30", "return_quant": str(kamagra_return)},
+                    {"product_code": "M1", "product_name": "Монаджио-Л таб.10мг+5мг №10 / AGIO / Индия",
+                     "card_code": "T25169", "order_quant": "50", "return_quant": "0"},
+                ],
+                "order_actions": [
+                    {"product_code": "K1", "product_name": "Камагра таб.100мг№4 Силденафил / Ажанта Фарма / Индия",
+                     "order_quant": "3", "return_quant": "0", "bonus_id": "62420",
+                     "action_name": bonus_name or "Камагра таб.100мг№4 Силденафил - Камагра супер таб.100мг/60мг №4 10+1"},
+                    {"product_code": "M1", "product_name": "Монаджио-Л таб.10мг+5мг №10 / AGIO / Индия",
+                     "order_quant": "25", "return_quant": "0", "bonus_id": "56334",
+                     "action_name": "Монаджио-Л таб.10мг+5мг №10 10+5"},
+                ],
+            },
+        }
+
+    def test_promo_bonus_above_paid_quantity_after_return_is_reported(self):
+        result = bot.check_promo_bonuses(self.promo_smartup())
+
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual(len(result["issues"]), 1)
+        issue = result["issues"][0]
+        self.assertEqual(issue["rule"], "10+1")
+        self.assertEqual((issue["paid"], issue["allowed"], issue["given"], issue["excess"]), (29, 2, 3, 1))
+
+    def test_promo_bonus_without_returns_is_ok(self):
+        result = bot.check_promo_bonuses(self.promo_smartup(kamagra_return=0))
+
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual(result["issues"], [])
+
+    def test_promo_without_rule_in_name_is_unchecked(self):
+        result = bot.check_promo_bonuses(self.promo_smartup(bonus_name="Камагра в подарок"))
+
+        self.assertEqual(result["unchecked"], ["Камагра таб.100мг№4 Силденафил"])
+        self.assertEqual(result["checked"], 1)
+
+    def promo_results(self, status_code):
+        wms = {"_error": "timeout"}
+        return {
+            "smartup": self.promo_smartup(status_code),
+            "warehouse_routing_exact": True,
+            "warehouse_names": ["Склад Ташкент"],
+            "regions": [{"name": "Ташкент", "selected": True, "wms_responsible": "Склад Ташкент", "wms": wms}],
+            "_elapsed": 0,
+        }
+
+    def test_promo_excess_is_a_problem_on_assembly_stage(self):
+        for language, expected in (("ru", "лишних 1"), ("uz", "ortiqcha 1")):
+            with self.subTest(language=language):
+                results = self.promo_results("B#V")
+                text = bot.format_result("4696103", results, language)
+
+                self.assertIn(expected, text)
+                self.assertEqual(results["_summary"]["outcome"], "problem")
+        self.assertIn("👤 Ответственный: оператор", bot.format_result("4696103", self.promo_results("B#V")))
+
+    def test_promo_check_is_skipped_for_archived_orders(self):
+        results = self.promo_results("A")
+        results["accounting"] = {"_error": "timeout"}
+
+        text = bot.format_result("4696103", results)
+
+        self.assertNotIn("🎁", text)
+        self.assertNotIn("лишних", text)
 
     def test_fully_returned_unassembled_item_finishes_wms_assembly(self):
         smartup = {

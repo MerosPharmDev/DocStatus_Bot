@@ -77,6 +77,11 @@ MESSAGES = {
         "status.processing_wait": "👤 Если стадия долго не меняется — обратитесь в финансовый отдел",
         "routing.found": "ℹ️ Склад определён по данным WMS: {names}",
         "routing.scan": "ℹ️ Склад не сопоставлен с настройками: выполнен поиск по всем WMS",
+        "routing.scan_not_found": "ℹ️ В этих WMS заявки нет: {names}",
+        "promo.header": "🎁 Акции",
+        "promo.ok": "✅ Акционный товар соответствует оплаченному количеству",
+        "promo.excess": "❌ {name}: акция {rule}, оплачено {paid} (возврат {returned}) — положено бонуса {allowed}, выдано {given}, лишних {excess}",
+        "promo.unchecked": "⚠️ Не удалось проверить акцию: {name}",
         "wms.no_regions": "❌ WMS проверить не удалось: нет настроенных складов",
         "result.region": "📍 Регион: {name}",
         "status.unknown": "⚠️ Для этой стадии правило проверки ещё не настроено",
@@ -133,6 +138,11 @@ MESSAGES = {
         "status.processing_wait": "👤 Bosqich uzoq vaqt o'zgarmasa, moliya bo'limiga murojaat qiling",
         "routing.found": "ℹ️ Ombor WMS ma'lumotlari bo'yicha aniqlandi: {names}",
         "routing.scan": "ℹ️ Ombor sozlamalarga mos kelmadi: barcha WMS tizimlarida qidirildi",
+        "routing.scan_not_found": "ℹ️ Bu WMS tizimlarida buyurtma yo'q: {names}",
+        "promo.header": "🎁 Aksiyalar",
+        "promo.ok": "✅ Aksiya tovari to'langan miqdorga mos keladi",
+        "promo.excess": "❌ {name}: aksiya {rule}, to'langan {paid} (qaytarilgan {returned}) — bonus {allowed} bo'lishi kerak, berilgan {given}, ortiqcha {excess}",
+        "promo.unchecked": "⚠️ Aksiyani tekshirib bo'lmadi: {name}",
         "wms.no_regions": "❌ WMSni tekshirib bo'lmadi: sozlangan omborlar yo'q",
         "result.region": "📍 Hudud: {name}",
         "status.unknown": "⚠️ Bu bosqich uchun tekshiruv qoidasi hali sozlanmagan",
@@ -357,6 +367,8 @@ UZ_REPLACEMENTS = {
     "Обратиться в бухгалтерию": "Buxgalteriyaga murojaat qilish",
     "Обратиться на склад": "Omborga murojaat qilish",
     "Обратитесь к оператору": "Operatorga murojaat qiling",
+    "Акционный товар выдан сверх условий акции": "Aksiya tovari aksiya shartlaridan ortiq berilgan",
+    "Оператор должен уменьшить акционный товар по условиям акции": "Operator aksiya tovarini aksiya shartlariga ko'ra kamaytirishi kerak",
     "Обратитесь в бухгалтерию": "Buxgalteriyaga murojaat qiling",
     "Обратитесь на склад": "Omborga murojaat qiling",
     "Smartup недоступен": "Smartup ishlamayapti",
@@ -1607,6 +1619,92 @@ def compare_series(smartup, wms):
     }
 
 
+PROMO_RULE_RE = re.compile(r"(\d+)\s*\+\s*(\d+)\s*$")
+
+
+def net_quantity(product):
+    """Quantity that stays with the client: ordered minus returned."""
+    try:
+        ordered = decimal_value(product.get("order_quant"))
+        returned = decimal_value(product.get("return_quant") or 0)
+        return max(ordered - returned, Decimal(0))
+    except (InvalidOperation, ValueError, TypeError):
+        pass
+    try:
+        return max(decimal_value(product.get("sold_quant")), Decimal(0))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def check_promo_bonuses(smartup):
+    """Compare promo goods with what the paid quantity earns after returns.
+
+    The promo rule is read from the end of action_name ("... 10+1": every 10
+    paid units earn 1 free unit).  The paid product is the one whose name the
+    action name starts with; if none, the product with the promo item's code.
+    """
+    order = smartup.get("order", {}) if isinstance(smartup, dict) else {}
+    if not isinstance(order, dict):
+        return {"checked": 0, "issues": [], "unchecked": []}
+    products = [p for p in order.get("order_products", []) or [] if isinstance(p, dict)]
+    actions = [a for a in order.get("order_actions", []) or [] if isinstance(a, dict)]
+
+    groups = {}
+    for action in actions:
+        key = str(action.get("bonus_id") or action.get("action_name") or action.get("product_code") or "")
+        groups.setdefault(key, []).append(action)
+
+    checked = 0
+    issues = []
+    unchecked = []
+    for rows in groups.values():
+        action_name = str(rows[0].get("action_name") or "").strip()
+        bonus_name = str(rows[0].get("product_name") or "").split(" / ")[0].strip()
+        label = bonus_name or action_name
+        rule = PROMO_RULE_RE.search(action_name)
+        if not rule or int(rule.group(1)) <= 0:
+            unchecked.append(label)
+            continue
+        threshold, bonus_per = int(rule.group(1)), int(rule.group(2))
+
+        base_products = [
+            p for p in products
+            if str(p.get("product_name") or "").split(" / ")[0].strip()
+            and action_name.casefold().startswith(
+                str(p.get("product_name") or "").split(" / ")[0].strip().casefold()
+            )
+        ]
+        if not base_products:
+            codes = {str(row.get("product_code") or "").strip().casefold() for row in rows}
+            base_products = [
+                p for p in products
+                if str(p.get("product_code") or "").strip().casefold() in codes
+            ]
+        paid_values = [net_quantity(p) for p in base_products]
+        given_values = [net_quantity(row) for row in rows]
+        if not base_products or None in paid_values or None in given_values:
+            unchecked.append(label)
+            continue
+
+        paid = sum(paid_values, Decimal(0))
+        given = sum(given_values, Decimal(0))
+        allowed = (paid // threshold) * bonus_per
+        checked += 1
+        if given > allowed:
+            issues.append({
+                "product_name": label,
+                "rule": f"{threshold}+{bonus_per}",
+                "paid": native_quantity(paid),
+                "returned": native_quantity(sum(
+                    (decimal_value(p.get("return_quant") or 0) for p in base_products), Decimal(0),
+                )),
+                "allowed": native_quantity(allowed),
+                "given": native_quantity(given),
+                "excess": native_quantity(given - allowed),
+            })
+    return {"checked": checked, "issues": issues, "unchecked": unchecked}
+
+
 def format_wms(wms, status_code, responsible="", series_check=None):
     wms = normalize_wms(wms)
     if wms.get("_error"):
@@ -2582,6 +2680,23 @@ def format_result(doc_number, results, language="ru"):
                 matched_names = results.get("wms_matched_regions", [])
                 if not matched_names:
                     lines.append(message_text(language, "routing.scan"))
+                    # The order was searched in every WMS and found nowhere.  When
+                    # some WMS did not answer, the order is most likely there, so
+                    # "not found" answers from the other WMS are not problems.
+                    failed = [
+                        item for item in region_results
+                        if isinstance(item.get("wms"), dict) and item["wms"].get("_error")
+                    ]
+                    if failed:
+                        not_found_names = [
+                            item["name"] for item in region_results if item not in failed
+                        ]
+                        if not_found_names:
+                            lines.append(message_text(
+                                language, "routing.scan_not_found",
+                                names=", ".join(not_found_names),
+                            ))
+                        region_results = failed
             if not region_results:
                 lines.append(message_text(language, "wms.no_regions"))
                 unavailable += 1
@@ -2608,6 +2723,26 @@ def format_result(doc_number, results, language="ru"):
                 if issue_count or error_count:
                     add_unique(required_actions, action)
                     add_unique(responsible_people, owner)
+
+            # Promo goods must still match the paid quantity after returns.
+            # Archived orders are closed, so this runs only on assembly stages.
+            promo = check_promo_bonuses(smartup)
+            if promo["checked"] or promo["unchecked"]:
+                lines.extend(["", message_text(language, "promo.header")])
+                for issue in promo["issues"]:
+                    lines.append(message_text(language, "promo.excess", name=issue["product_name"],
+                                              rule=issue["rule"], paid=issue["paid"],
+                                              returned=issue["returned"], allowed=issue["allowed"],
+                                              given=issue["given"], excess=issue["excess"]))
+                for name in promo["unchecked"]:
+                    lines.append(message_text(language, "promo.unchecked", name=name))
+                if promo["checked"] and not promo["issues"]:
+                    lines.append(message_text(language, "promo.ok"))
+                if promo["issues"]:
+                    problems += 1
+                    add_unique(problem_reasons, "Акционный товар выдан сверх условий акции")
+                    add_unique(required_actions, "Оператор должен уменьшить акционный товар по условиям акции")
+                    add_unique(responsible_people, "оператор")
 
         elif status_code == "A":
             accounting_result = format_accounting(results.get("accounting", {}))
